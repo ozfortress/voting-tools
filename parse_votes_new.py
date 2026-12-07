@@ -1,6 +1,7 @@
 import argparse
 import json
 import sys
+from collections import Counter
 from io import *
 
 # Syntax
@@ -9,8 +10,14 @@ from io import *
 
 # -d just adds the score to the end of the vote, for debugging purposes.
 # -n doesn't cap the number of winners to 3.
-# -t intelligently handles ties: ensures at least 3 winners by including all tied entrants at a given score rank before filling from the next rank
+# -t fills 1st, 2nd and 3rd place, with tied entrants sharing a place.
 # -fp breaks ties using first-preference (1st place vote) totals.
+# -md bolds the first place winner(s) in Markdown.
+
+# Votes are counted case-insensitively, so these remember how names were typed.
+labels = {}  # divisions and categories
+spellings = {}  # every spelling of each name voted for
+team_names = {}  # how each team typed its own name
 
 
 def main():
@@ -25,13 +32,19 @@ def main():
     parser.add_argument(
         "--ties",
         "-t",
-        help="Intelligently handles ties: ensures at least 3 winners by including all tied entrants at a given score rank before filling from the next rank",
+        help="Fill 1st, 2nd and 3rd place, with tied entrants sharing a place",
         action="store_true",
     )
     parser.add_argument(
         "--firstpref",
         "-fp",
         help="Break ties using first-preference (1st place vote) totals",
+        action="store_true",
+    )
+    parser.add_argument(
+        "--markdown",
+        "-md",
+        help="Bold the first place winner(s) in Markdown",
         action="store_true",
     )
     args = parser.parse_args()
@@ -43,6 +56,8 @@ def main():
     smart_ties = args.ties
     global firstpref
     firstpref = args.firstpref
+    global markdown
+    markdown = args.markdown
     # If the file doesnt exist, exit
     rawvotes = dict()
     try:
@@ -50,7 +65,10 @@ def main():
             rawvotes = parse_votes(votes_file)
 
         #   for k       , v      in sorted(rawvotes.items()):
-        for division, voting in sorted(rawvotes.items()):
+        for index, (division, voting) in enumerate(sorted(rawvotes.items())):
+            # Markdown needs a gap here, or the line above joins the next heading
+            if markdown and index:
+                print()
             produce_division_report(division, voting)
 
     except FileNotFoundError:
@@ -60,7 +78,7 @@ def main():
 
 def parse_votes(votes_file: TextIOWrapper):
     # Read the file by line
-    lines = [vote_line.strip().lower() for vote_line in votes_file.readlines()]
+    lines = [vote_line.strip() for vote_line in votes_file.readlines()]
     #  if vote_line not in ['', '\n']]
     voting_divisions = {}
     i = 0
@@ -74,7 +92,8 @@ def parse_votes(votes_file: TextIOWrapper):
         # Process each line of the votes dump.
         separator = line.split(":", 1)
         try:
-            question = separator[0].strip()
+            label = separator[0].strip()
+            question = label.lower()
             response = separator[1].strip()
         except IndexError:
             print(f"[[ERROR]]: Malformed line {i} : {line}")
@@ -85,17 +104,18 @@ def parse_votes(votes_file: TextIOWrapper):
             question == "your team division"
             or question == "division (premier/high/intermediate/main/open)"
         ):
-            current_division = response
+            current_division = response.lower()
+            labels.setdefault(current_division, response)
         elif question == "your team name" or question == "team name":
             # End of previous teams votes. In the event of the first team, nothing preceeded this so nothing happened.
-            pass
+            team_names[response.lower()] = response
         else:
             # The response is a comma separated list of votes, in theory.
             # Assuming that the response has been pre-santized, we can split it by commas.
-            if len(response.split(",")) > 1:
-                response = response.split(",")
-            else:
-                response = [response]
+            names = [name.strip() for name in response.split(",")]
+            for name in names:
+                spellings.setdefault(name.lower(), Counter())[name] += 1
+            response = [name.lower() for name in names]
             # warn if more than 3 votes are given.
             if len(response) > 3:
                 print(f"[[WARNING]]: Too many votes given for line {i} : {line}")
@@ -105,6 +125,7 @@ def parse_votes(votes_file: TextIOWrapper):
                 voting_divisions[current_division] = {}
 
             # What category is this vote for?
+            labels.setdefault(question, label)
             if question not in voting_divisions[current_division]:
                 voting_divisions[current_division][question] = []
 
@@ -114,8 +135,15 @@ def parse_votes(votes_file: TextIOWrapper):
     return voting_divisions
 
 
+def display_name(name, category):
+    # A team's own spelling wins, otherwise the most common one in the votes
+    if "team" in category and name in team_names:
+        return team_names[name]
+    return spellings[name].most_common(1)[0][0]
+
+
 def produce_division_report(division, voting):
-    print(division)
+    print(labels.get(division, division))
     print("=" * len(division))
 
     # loop through categories
@@ -126,7 +154,6 @@ def produce_division_report(division, voting):
         first_prefs = {}
         for ballot in ballots:
             for i, vote in enumerate(ballot):
-                vote = vote.strip()
                 if vote not in scores:
                     scores[vote] = 0
                 scores[vote] += 3 - min(
@@ -134,39 +161,31 @@ def produce_division_report(division, voting):
                 )  # 3, 2, 1, and then don't count anything after
                 if i == 0:
                     first_prefs[vote] = first_prefs.get(vote, 0) + 1
+        # Entrants with the same rank are tied
+        def rank(w):
+            return (scores[w], first_prefs.get(w, 0) if firstpref else 0)
+
         # sort the scores and get the top 3
-        if firstpref:
-            winners = sorted(
-                scores, key=lambda w: (scores[w], first_prefs.get(w, 0)), reverse=True
-            )
-        else:
-            winners = sorted(scores, key=scores.get, reverse=True)
+        winners = sorted(scores, key=rank, reverse=True)
+        top_rank = rank(winners[0])
         if smart_ties:
-            # Group winners by score, then take entire groups from highest
-            # down until we have at least 3 winners. This ensures ties at a
-            # given rank are never split.
-            score_groups = {}
-            for w in winners:
-                score_groups.setdefault(scores[w], []).append(w)
-            result = []
-            for score in sorted(score_groups.keys(), reverse=True):
-                result.extend(score_groups[score])
-                if len(result) >= 3:
-                    break
-            winners = result
+            # Take the three best ranks, so every place has a recipient even when
+            # there are ties. Entrants with no points can't place.
+            places = sorted({rank(w) for w in winners if scores[w] > 0}, reverse=True)
+            winners = [w for w in winners if rank(w) in places[:3]]
         elif not nocap:
             winners = winners[:3]
-        printstring = vote_category + ": "
+        entries = []
         for winner in winners:
+            entry = display_name(winner, vote_category)
+            if markdown and rank(winner) == top_rank:
+                entry = f"**{entry}**"
             if debug and firstpref:
-                printstring += (
-                    f"{winner} ({scores[winner]}, {first_prefs.get(winner, 0)}fp), "
-                )
+                entry += f" ({scores[winner]}, {first_prefs.get(winner, 0)}fp)"
             elif debug:
-                printstring += f"{winner} ({scores[winner]}), "
-            else:
-                printstring += f"{winner}, "
-        print(printstring[:-2])
+                entry += f" ({scores[winner]})"
+            entries.append(entry)
+        print(f"{labels[vote_category]}: {', '.join(entries)}")
 
 
 if __name__ == "__main__":
