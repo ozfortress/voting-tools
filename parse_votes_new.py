@@ -1,4 +1,5 @@
 import json, argparse
+import sys
 from io import *
 
 # Syntax
@@ -8,6 +9,8 @@ from io import *
 # -d just adds the score to the end of the vote, for debugging purposes.
 
 def main():
+    # Team names can contain characters the Windows default encoding can't print
+    sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser()
     parser.add_argument('--file', '-f', help='File to read votes from', required=True)
     parser.add_argument('--debug', '-d', help='Debug mode', action='store_true')
@@ -20,7 +23,7 @@ def main():
     # If the file doesnt exist, exit
     rawvotes = dict()
     try:
-        with open(args.file, 'r') as votes_file:
+        with open(args.file, 'r', encoding='utf-8-sig') as votes_file:
             rawvotes = parse_votes(votes_file)
 
     #   for k       , v      in sorted(rawvotes.items()):
@@ -45,7 +48,7 @@ def parse_votes(votes_file: TextIOWrapper):
         if line == '': continue
         if line == '\n': continue
         # Process each line of the votes dump.
-        separator = line.split(':')
+        separator = line.split(':', 1)
         try:
             question = separator[0].strip()
             response = separator[1].strip()
